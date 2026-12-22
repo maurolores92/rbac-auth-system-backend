@@ -3,6 +3,8 @@
   "collection": "@nestjs/schematics",
   "sourceRoot": "src",
   "compilerOptions": {
-    "deleteOutDir": true
+    "deleteOutDir": true,
+    "assets": ["database/migrations/*.sql"],
+    "plugins": [{ "name": "@nestjs/swagger", "options": { "introspectComments": true } }]
   }
 }

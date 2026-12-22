@@ -1,32 +1,28 @@
-import { Module } from '@nestjs/common';
-import { ConfigModule, ConfigService } from '@nestjs/config';
-import { SequelizeModule } from '@nestjs/sequelize';
-import { SyncService } from './sync.service';
-import { SeedModule } from '../modules/seeders/seeders.module';
+import { Global, Module } from '@nestjs/common'
+import { SequelizeModule } from '@nestjs/sequelize'
+import type { SequelizeOptions } from 'sequelize-typescript'
+import { ENV, type Env } from '../config/env'
+import { MODELS } from './models'
 
+/** El esquema solo cambia con migraciones: acá no se usa `sync`. */
+export const getDatabaseOptions = (env: Env): SequelizeOptions => ({
+  dialect: 'postgres',
+  host: env.DATABASE_HOST,
+  port: env.DATABASE_PORT,
+  username: env.DATABASE_USER,
+  password: env.DATABASE_PASSWORD,
+  database: env.DATABASE_NAME,
+  define: { underscored: true, timestamps: true },
+  models: MODELS,
+  pool: { max: 10 },
+  logging: false
+})
+
+const forFeature = SequelizeModule.forFeature(MODELS)
+
+@Global()
 @Module({
-  imports: [
-    SequelizeModule.forRootAsync({
-      imports: [ConfigModule],
-      inject: [ConfigService],
-      useFactory: (configService: ConfigService) => ({
-        dialect: 'postgres',
-        host: configService.get<string>('DATABASE_HOST'),
-        port: configService.get<number>('DATABASE_PORT'),
-        username: configService.get<string>('DATABASE_USER'),
-        password: configService.get<string>('DATABASE_PASSWORD'),
-        database: configService.get<string>('DATABASE_NAME'),
-        autoLoadModels: true,
-        define: {
-          underscored: true,
-          timestamps: true,
-        },
-        synchronize: false,
-      }),
-    }),
-    SeedModule,
-  ],
-  providers: [SyncService],
-  exports: [SequelizeModule],
+  imports: [SequelizeModule.forRootAsync({ inject: [ENV], useFactory: getDatabaseOptions }), forFeature],
+  exports: [forFeature]
 })
 export class DatabaseModule {}
