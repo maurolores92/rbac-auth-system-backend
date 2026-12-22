@@ -1,404 +1,134 @@
-import * as bcrypt from "bcrypt";
-import { Op } from 'sequelize';
-import { Sequelize } from "sequelize-typescript";
-import { BadRequestException, Injectable, Logger, NotFoundException } from '@nestjs/common';
-import { InjectModel } from '@nestjs/sequelize';
-import { CrudService } from 'src/common/crud/crud.service';
-import { Role } from '../role/role.model';
-import { Users } from "./users.model";
+import { BadRequestException, ConflictException, Injectable, NotFoundException } from '@nestjs/common'
+import { InjectModel } from '@nestjs/sequelize'
+import { Op, type WhereOptions } from 'sequelize'
+import { toPageOptions, type Page } from '../../common/pagination'
+import { matchesText } from '../../common/search'
+import { assertCovers } from '../access/privileges'
+import { AuditService } from '../audit/audit.service'
+import type { AuthUser } from '../auth/auth-user'
+import { hashPassword } from '../auth/password'
+import { SessionsService } from '../auth/sessions.service'
+import { Role } from '../roles/role.model'
+import { RolesService } from '../roles/roles.service'
+import { inTeam } from './team-scope'
+import { Users } from './user.model'
+import type { CreateUserDto, FindUsersDto, ResetPasswordDto, SetActiveDto, UpdateUserDto } from './users.dto'
 
+const WITH_ROLE = { model: Role, attributes: ['id', 'name', 'slug', 'color'] }
 
 @Injectable()
-export class UsersService extends CrudService<Users> {
-   private readonly logger = new Logger(UsersService.name);
+export class UsersService {
   constructor(
-    @InjectModel(Users) private readonly userModel: typeof Users, private sequelize: Sequelize, ) { super(userModel); }
+    @InjectModel(Users) private readonly users: typeof Users,
+    private readonly roles: RolesService,
+    private readonly sessions: SessionsService,
+    private readonly audit: AuditService
+  ) {}
 
-  override async create(data: any, createdByAdminId?: number): Promise<Users> {
-    const transaction = await this.sequelize.transaction();
-    try {
-      const {roleId, password, ...userData} = data;
-
-      const userExist = await this.userModel.findOne({where: {email: userData.email}, transaction});
-      if(userExist) {
-        throw new BadRequestException('El usuario ya existe');
-      }
-      
-      let finalRoleId = null;
-      let isAdmin = false;
-      
-      if (roleId) {
-        const role = await Role.findByPk(roleId, {transaction});
-        if(!role) {
-          throw new BadRequestException('El rol no es válido');
-        }
-        finalRoleId = roleId;
-        
-        if (role.slug === 'admin') {
-          isAdmin = true;
-        }
-      }
-      
-      const hashedPassword = await bcrypt.hash(password, 10);
-      userData.password = hashedPassword;
-      
-      const user = await this.userModel.create({
-        ...userData,
-        roleId: finalRoleId,
-        isAdmin: isAdmin, // true solo si el rol es admin
-        createdByAdminId: createdByAdminId || null, // Guardar el ID del admin que crea el usuario
-        isActive: true, 
-        isVerified: false
-      }, {transaction});
-      
-      await transaction.commit();
-
-      const createdUser = await this.userModel.findByPk(user.id, {
-        attributes: { exclude: ['password'] },
-        include: [{ model: Role, as: 'role' }, { model: Role, as: 'customRoles' }]
-      });
-      
-      return createdUser!;
-    } catch (error: any) {
-      this.logger.error(error.message);
-      await transaction.rollback();
-      
-      throw error;
-    }
-  }
-
-  override async findAll(adminId?: number): Promise<Users[]> {
-    const where: any = {};
-    
-    if (adminId) {
-      where.createdByAdminId = adminId;
-    }
-    
-    const users = await this.userModel.findAll({
-      where,
-      attributes: { exclude: ['password'] },
-      include: [{ model: Role, as: 'role' }],
-    });
-
-    return users;
-  }
-
-  async findAllQuerys(
-    page: number,
-    pageSize: number,
-    filters: { search?: string; roleId?: number },
-  ): Promise<any> {
-    const offset = page * pageSize;
-    const limit = pageSize;
-
-    const where: any = {};
-    if (filters.search) {
-      where[Op.or] = [
-        { name: { [Op.like]: `%${filters.search}%` } },
-        { lastName: { [Op.like]: `%${filters.search}%` } },
-        { email: { [Op.like]: `%${filters.search}%` } }
-      ];
-    }
-    if (filters.roleId) {
-      where.roleId = filters.roleId;
-    }
-    
-    const users = await this.userModel.findAndCountAll({
-      where,
-      offset,
-      limit,
-      attributes: { exclude: ['password'] },
-      include: [
-        {
-          model: Role,
-          as: 'role',
-          where: {slug: {[Op.ne]: 'superadmin'}},
-        }
+  async find({ search, roleId, isActive, ...page }: FindUsersDto, { tenantId }: AuthUser): Promise<Page<Users>> {
+    const filters: WhereOptions[] = [inTeam(tenantId)]
+    if (roleId !== undefined) filters.push({ roleId })
+    if (isActive !== undefined) filters.push({ isActive })
+    if (search) filters.push(matchesText(search, ['Users.name', 'Users.last_name'], ['Users.email']))
+    const { rows, count } = await this.users.findAndCountAll({
+      where: { [Op.and]: filters },
+      include: [WITH_ROLE],
+      order: [
+        ['isAdmin', 'DESC'],
+        ['name', 'ASC'],
+        ['id', 'ASC']
       ],
-    });
-    
-    return {
-      total: users.count,
-      data: users.rows,
-      page,
-      pageSize
-    };
+      ...toPageOptions(page)
+    })
+
+    return { items: rows, total: count }
   }
 
-  override async findOne(id: number): Promise<Users> {
-    const user = await this.userModel.findByPk(id, {
-      attributes: { exclude: ['password'] }
-    });
+  async create({ password, ...input }: CreateUserDto, user: AuthUser) {
+    await this.assertEmailIsFree(input.email)
+    const role = input.roleId ? await this.roles.findAssignable(input.roleId, user) : null
 
-    if (!user) {
-      throw new NotFoundException(`Record with id ${id} not found`);
+    const created = await this.users.create({
+      ...input,
+      password: await hashPassword(password),
+      createdByAdminId: user.tenantId
+    })
+    await this.audit.record(user, 'user.created', { target: created.fullName, details: { role: role?.name ?? null } })
+
+    return this.findOne(created.id, user)
+  }
+
+  async update(id: number, input: UpdateUserDto, user: AuthUser) {
+    const target = await this.findManageable(id, user, { allowSelf: true })
+    if (input.email && input.email !== target.email) await this.assertEmailIsFree(input.email)
+    if (input.roleId !== undefined && input.roleId !== target.roleId) {
+      if (target.isAdmin) throw new BadRequestException('No se puede cambiar el rol de quien administra el equipo')
+      if (target.id === user.id) throw new BadRequestException('No podés cambiar tu propio rol')
+      if (input.roleId) await this.roles.findAssignable(input.roleId, user)
     }
 
-    return user;
+    const previousRole = target.role?.name ?? null
+    target.set(input)
+    const fields = (target.changed() || []).filter(field => field !== 'updatedAt')
+    if (!fields.length) return target
+    await target.save()
+
+    const updated = await this.findOne(id, user)
+    const details = fields.includes('roleId')
+      ? { fields, from: previousRole, to: updated.role?.name ?? null }
+      : { fields }
+    await this.audit.record(user, 'user.updated', { target: updated.fullName, details })
+
+    return updated
   }
 
-  async findOneByEmail(userEmail: string): Promise<any> {
-    const user = await this.userModel.findOne({
-      where: { email: userEmail },
-      include: [{ model: Role, as: 'role' }],
-    });
+  /** Desactivar cierra las sesiones abiertas de la persona. */
+  async setActive(id: number, { isActive }: SetActiveDto, user: AuthUser) {
+    const target = await this.findManageable(id, user)
+    if (target.isActive === isActive) return target
 
-    if (!user) {
-      throw new BadRequestException(`Record with email: ${userEmail} not found`);
+    await target.update({ isActive })
+    if (!isActive) await this.sessions.revokeAll(id)
+    await this.audit.record(user, isActive ? 'user.enabled' : 'user.disabled', { target: target.fullName })
+
+    return target
+  }
+
+  async resetPassword(id: number, { password }: ResetPasswordDto, user: AuthUser) {
+    const target = await this.findManageable(id, user)
+    await target.update({ password: await hashPassword(password) })
+    await this.sessions.revokeAll(id)
+    await this.audit.record(user, 'user.password-reset', { target: target.fullName })
+  }
+
+  async remove(id: number, user: AuthUser) {
+    const target = await this.findManageable(id, user)
+    await target.destroy()
+    await this.audit.record(user, 'user.deleted', { target: target.fullName, details: { email: target.email } })
+  }
+
+  /** Persona sobre la que se puede actuar: no es quien administra ni tiene más permisos que quien lo pide. */
+  private async findManageable(id: number, user: AuthUser, { allowSelf = false } = {}) {
+    const target = await this.findOne(id, user)
+    if (target.id === user.id) {
+      if (allowSelf) return target
+      throw new BadRequestException('No podés hacer esto sobre tu propia cuenta')
     }
-    
-    return {
-      id: user.id,
-      name: user.name,
-      lastName: user.lastName,
-      email: user.email,
-      password: user.password,
-      isAdmin: user.isAdmin,
-      createdByAdminId: user.createdByAdminId,
-      role: user.role ? user.role.slug : null
-    };
+    if (target.isAdmin) throw new BadRequestException('Solo quien administra el equipo puede modificar su cuenta')
+    const role = target.roleId ? await Role.findByPk(target.roleId) : null
+    assertCovers(user, role?.permissions ?? [], 'Esta persona tiene permisos que vos no tenés')
+
+    return target
   }
 
-  async isUserUnique(userEmail: string): Promise<Boolean> {
-    const user = await this.userModel.findOne({
-      where: { email: userEmail.toLowerCase() },
-    });
+  private async findOne(id: number, { tenantId }: AuthUser) {
+    const user = await this.users.findOne({ where: { [Op.and]: [{ id }, inTeam(tenantId)] }, include: [WITH_ROLE] })
+    if (!user) throw new NotFoundException('Usuario no encontrado')
 
-    return user == null;
+    return user
   }
 
-  async changePassword(userId: number, newPassword: string): Promise<any> {
-    const user = await this.userModel.findByPk(userId);
-    if (!user) {
-      throw new NotFoundException('Usuario no encontrado');
-    }
-  
-    const hashedPassword = await Users.hashPassword(newPassword);
-    user.password = hashedPassword;
-    await user.save();
-  
-    return { message: 'Contraseña actualizada exitosamente' };
+  private async assertEmailIsFree(email: string) {
+    if (await this.users.count({ where: { email } })) throw new ConflictException('Ya existe una cuenta con ese email')
   }
-
-  async updateUser(userId: number, updateData: any, adminId?: number): Promise<Users> {
-    const transaction = await this.sequelize.transaction();
-    try {
-      const user = await this.userModel.findByPk(userId, {transaction});
-      if (!user) {
-        throw new NotFoundException(`Usuario con ID ${userId} no encontrado`);
-      }
-      
-      // Si se proporciona adminId, verificar que el usuario fue creado por ese admin
-      if (adminId && user.createdByAdminId !== adminId) {
-        throw new BadRequestException('No tienes permiso para editar este usuario');
-      }
-      
-      const { password, ...allowedUpdates } = updateData;
-      
-      // Si se está actualizando el email, verificar que no exista
-      if (allowedUpdates.email && allowedUpdates.email !== user.email) {
-        const existingUser = await this.userModel.findOne({
-          where: { email: allowedUpdates.email },
-          transaction
-        });
-        if (existingUser) {
-          throw new BadRequestException('El email ya está en uso');
-        }
-      }
-      
-      await user.update(allowedUpdates, {transaction});
-    
-      await transaction.commit();
-      
-      const updatedUser = await this.userModel.findByPk(userId, {
-        attributes: { exclude: ['password'] }
-      });
-      
-      return updatedUser!;
-    } catch (error) {
-      await transaction.rollback();
-      throw error;
-    }
-  }
-
-  async deleteUser(userId: number, adminId?: number): Promise<void> {
-    const transaction = await this.sequelize.transaction();
-    try {
-      const user = await this.userModel.findByPk(userId, {transaction});
-      if (!user) {
-        throw new NotFoundException(`Usuario con ID ${userId} no encontrado`);
-      }
-      
-      // Si se proporciona adminId, verificar que el usuario fue creado por ese admin
-      if (adminId && user.createdByAdminId !== adminId) {
-        throw new BadRequestException('No tienes permiso para eliminar este usuario');
-      }
-      
-      await user.destroy({transaction});
-      await transaction.commit();
-    } catch (error) {
-      await transaction.rollback();
-      throw error;
-    }
-  }
-
-  async getUserProfile(userId: number) {
-    const userWithRole = await this.userModel.findByPk(userId, {
-      include: [{ model: Role, as: 'role' }, { model: Role, as: 'customRoles' }],
-      attributes: { exclude: ['password'] }
-    });
-
-    if (!userWithRole) {
-      throw new Error('Usuario no encontrado');
-    }
-
-    const roleSlug = userWithRole.role?.slug || null;
-    const isDelivery = roleSlug === 'delivery';
-
-    return {
-      user: {
-        id: userWithRole.id,
-        name: userWithRole.name,
-        lastName: userWithRole.lastName,
-        email: userWithRole.email,
-        role: roleSlug,
-        isAdmin: userWithRole.isAdmin,
-        customRoles: userWithRole.customRoles || [],
-      },
-      delivery: isDelivery,
-    };
-  }
-
-  async createCustomRole(adminUserId: number, roleData: any): Promise<Role> {
-    const transaction = await this.sequelize.transaction();
-    try {
-      console.log('[createCustomRole] Input:', { adminUserId, roleData });
-      
-      // Verificar que el usuario sea admin
-      const admin = await this.userModel.findByPk(adminUserId, {transaction});
-      console.log('[createCustomRole] Admin found:', {
-        id: admin?.id,
-        email: admin?.email,
-        isAdmin: admin?.isAdmin
-      });
-      
-      if (!admin || !admin.isAdmin) {
-        throw new BadRequestException('Solo los usuarios admin pueden crear roles');
-      }
-
-      // Verificar que no exista un rol con el mismo slug para este admin
-      const existingRole = await Role.findOne({
-        where: { slug: roleData.slug, userId: adminUserId },
-        transaction
-      });
-      if (existingRole) {
-        throw new BadRequestException('Ya existe un rol con este slug');
-      }
-
-      const newRole = await Role.create({
-        ...roleData,
-        userId: adminUserId
-      }, {transaction});
-
-      await transaction.commit();
-      console.log('[createCustomRole] Role created successfully:', newRole.id);
-      return newRole;
-    } catch (error) {
-      await transaction.rollback();
-      console.error('[createCustomRole] Error:', error.message);
-      throw error;
-    }
-  }
-
-  async getUserCustomRoles(userId: number): Promise<Role[]> {
-    const roles = await Role.findAll({
-      where: { userId: userId }
-    });
-    return roles;
-  }
-
-  async getAllAvailableRoles(): Promise<Role[]> {
-    // Roles global (sin userId)
-    const globalRoles = await Role.findAll({
-      where: { userId: null }
-    });
-    return globalRoles;
-  }
-
-  async updateCustomRole(adminUserId: number, roleId: number, roleData: any): Promise<Role> {
-    const transaction = await this.sequelize.transaction();
-    try {
-      console.log('[updateCustomRole] Input:', { adminUserId, roleId, roleData });
-
-      // Buscar el rol
-      const role = await Role.findByPk(roleId, { transaction });
-      if (!role) {
-        throw new NotFoundException('Rol no encontrado');
-      }
-
-      // Verificar que el rol pertenezca al usuario
-      if (role.userId !== adminUserId) {
-        throw new BadRequestException('No tienes permiso para editar este rol');
-      }
-
-      // Si se está cambiando el slug, verificar que no exista otro rol con ese slug para este usuario
-      if (roleData.slug && roleData.slug !== role.slug) {
-        const existingRole = await Role.findOne({
-          where: { slug: roleData.slug, userId: adminUserId },
-          transaction
-        });
-        if (existingRole) {
-          throw new BadRequestException('Ya existe un rol con este slug');
-        }
-      }
-
-      await role.update(roleData, { transaction });
-      await transaction.commit();
-      
-      console.log('[updateCustomRole] Role updated successfully');
-      return role;
-    } catch (error) {
-      await transaction.rollback();
-      console.error('[updateCustomRole] Error:', error.message);
-      throw error;
-    }
-  }
-
-  async deleteCustomRole(adminUserId: number, roleId: number): Promise<void> {
-    const transaction = await this.sequelize.transaction();
-    try {
-      console.log('[deleteCustomRole] Input:', { adminUserId, roleId });
-
-      // Buscar el rol
-      const role = await Role.findByPk(roleId, { transaction });
-      if (!role) {
-        throw new NotFoundException('Rol no encontrado');
-      }
-
-      // Verificar que el rol pertenezca al usuario
-      if (role.userId !== adminUserId) {
-        throw new BadRequestException('No tienes permiso para eliminar este rol');
-      }
-
-      // Verificar que no haya usuarios con este rol
-      const usersWithRole = await this.userModel.count({
-        where: { roleId: roleId },
-        transaction
-      });
-      
-      if (usersWithRole > 0) {
-        throw new BadRequestException(`No se puede eliminar el rol porque hay ${usersWithRole} usuario(s) asignado(s)`);
-      }
-
-      await role.destroy({ transaction });
-      await transaction.commit();
-      
-      console.log('[deleteCustomRole] Role deleted successfully');
-    } catch (error) {
-      await transaction.rollback();
-      console.error('[deleteCustomRole] Error:', error.message);
-      throw error;
-    }
-  }
-
 }
